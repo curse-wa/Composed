@@ -125,9 +125,10 @@ local function importList(text)
     if exportList(result)~=text then return nil,"Invalid list format." end
     return result
 end
-local function count(id, bagsOnly)
+local function count(id, bagsOnly, includeUses)
     if not getCount then return nil end
-    local ok, n = pcall(getCount, id, not bagsOnly and db.includeBank, false)
+    -- Equipment-set callers omit includeUses: they need physical copies.
+    local ok, n = pcall(getCount, id, not bagsOnly and db.includeBank, includeUses == true)
     if ok and not secret(n) and type(n) == "number" then return n end
 end
 local function info(id)
@@ -300,7 +301,8 @@ local function setProgress(item)
 end
 local function progress(item)
     if item.kind=="set" then return setProgress(item) end
-    return count(item.id),item.goal
+    -- Charged items use remaining charges; ordinary items use their quantity.
+    return count(item.id, false, true),item.goal
 end
 local function colorCount(n, goal)
     if not n or goal==0 then return .65,.65,.65 end
