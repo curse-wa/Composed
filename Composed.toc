@@ -2,7 +2,7 @@
 ## Title: Composed
 ## Notes: Item & Set Inventory Manager
 ## Author: Curse
-## Version: 0.13.9
+## Version: 0.16.0
 ## IconTexture: Interface\AddOns\Composed\Media\icon
 ## SavedVariables: ComposedDB
 ## SavedVariablesPerCharacter: ComposedCharacterDB
