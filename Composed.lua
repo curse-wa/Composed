@@ -27,6 +27,8 @@ local function items() return profile().items end
 local alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 local reverse={}; for i=1,#alphabet do reverse[alphabet:sub(i,i)]=i-1 end
 local PREFIX="COMPOSED1:"
+local PREFIX4="COMPOSED4:"
+local PREFIX3="COMPOSED3:"
 local PREFIX2="COMPOSED2:"
 local MAX_SHARE_ITEMS=1000
 local MAX_SHARE_LENGTH=32768
@@ -74,16 +76,47 @@ local function setKey(item)
     local ids={}; for i,id in ipairs(item.members) do ids[i]=id end; table.sort(ids)
     return item.name..":"..table.concat(ids,",")
 end
+local function hasItem(item,id)
+    if item.id==id then return true end
+    if item.alts then
+        for _,alt in ipairs(item.alts) do if alt==id then return true end end
+    end
+    return false
+end
+local function optionIDs(item)
+    local ids={item.id}
+    for _,id in ipairs(item.alts) do ids[#ids+1]=id end
+    return ids
+end
 local function exportList(p)
     if not validName(p.name) or #p.items>MAX_SHARE_ITEMS then return nil,"List name or size is not supported for sharing." end
     local prefix=PREFIX
-    for _,item in ipairs(p.items) do if item.kind=="set" then prefix=PREFIX2; break end end
+    for _,item in ipairs(p.items) do
+        if item.alts then prefix=PREFIX4; break
+        elseif item.kind=="category" then prefix=PREFIX3
+        elseif item.kind=="set" and prefix==PREFIX then prefix=PREFIX2 end
+    end
+    local size=#p.items
     local lines={p.name,tostring(#p.items)}; local seen={}
     for _,item in ipairs(p.items) do
-        if item.kind=="set" then
+        if item.kind=="category" then
+            if not validName(item.name) then return nil,"Invalid category name." end
+            lines[#lines+1]="C:"..item.size..":"..encode64(item.name)
+        elseif item.kind=="set" then
             if not validSet(item) then return nil,"List contains an invalid equipment set." end
             -- Export a portable snapshot, never a character GUID or local set ID.
             lines[#lines+1]="S:"..encode64(item.name)..":"..item.icon..":"..table.concat(item.members,",")
+        elseif item.alts then
+            size=size+#item.alts
+            if size>MAX_SHARE_ITEMS or #item.alts==0 or (item.alias and not validName(item.alias)) then
+                return nil,"Invalid alternatives or too many items to share."
+            end
+            local ids=optionIDs(item)
+            for _,id in ipairs(ids) do
+                if seen[id] or not validPair(id,item.goal) then return nil,"Invalid or duplicate alternative." end
+                seen[id]=true
+            end
+            lines[#lines+1]="A:"..item.goal..":"..encode64(item.alias or "")..":"..table.concat(ids,",")
         else
             if not validPair(item.id,item.goal) or seen[item.id] then return nil,"List contains an invalid or duplicate item." end
             seen[item.id]=true; lines[#lines+1]=string.format("%d:%d",item.id,item.goal)
@@ -97,18 +130,42 @@ local function importList(text)
     if #text>MAX_SHARE_LENGTH then return nil,"Import string is too long." end
     text=text:gsub("%s","")
     local prefix=text:sub(1,#PREFIX)
-    if prefix~=PREFIX and prefix~=PREFIX2 then return nil,"Invalid or unsupported Composed export." end
+    if prefix~=PREFIX and prefix~=PREFIX2 and prefix~=PREFIX3 and prefix~=PREFIX4 then return nil,"Invalid or unsupported Composed export." end
     local raw=decode64(text:sub(#prefix+1))
     if not raw then return nil,"Invalid encoded data." end
     local name,n,rest=raw:match("^([^\n]*)\n(%d+)\n?(.*)$"); n=tonumber(n)
     if not validName(name) or not n or n>MAX_SHARE_ITEMS then return nil,"Invalid list name or size." end
-    local result={name=name,items={}}; local seen={}
+    local groupEnd=0; local result={name=name,items={}}; local seen={}
     for line in (rest.."\n"):gmatch("([^\n]*)\n") do
         if #result.items==n then
             if n==0 and rest=="" then break end
             return nil,"Unexpected extra item data."
         end
-        if prefix==PREFIX2 and line:sub(1,2)=="S:" then
+        if prefix==PREFIX4 and line:sub(1,2)=="A:" then
+            local goal,title,ids=line:match("^A:(%d+):([^:]*):([%d,]+)$")
+            if not ids then return nil,"Invalid alternatives." end
+            local item={goal=tonumber(goal),alts={}}
+            if title~="" then
+                item.alias=decode64(title)
+                if not validName(item.alias) then return nil,"Invalid alternative name." end
+            end
+            for token in ids:gmatch("%d+") do
+                local id=tonumber(token)
+                if seen[id] or not validPair(id,item.goal) then return nil,"Invalid or duplicate alternative." end
+                seen[id]=true
+                if not item.id then item.id=id else item.alts[#item.alts+1]=id end
+            end
+            if #item.alts==0 then return nil,"Missing alternatives." end
+            result.items[#result.items+1]=item
+        elseif (prefix==PREFIX3 or prefix==PREFIX4) and line:sub(1,2)=="C:" then
+            local size,encoded=line:match("^C:(%d+):(.+)$")
+            local title=encoded and decode64(encoded)
+            local index=#result.items+1
+            size=tonumber(size)
+            if not validName(title) or index<=groupEnd or not size or size>n-index then return nil,"Invalid category." end
+            groupEnd=index+size
+            result.items[index]={kind="category",name=title,size=size}
+        elseif prefix~=PREFIX and line:sub(1,2)=="S:" then
             local encoded,icon,ids=line:match("^S:([^:]+):(%d+):([%d,]+)$")
             if not encoded then return nil,"Invalid equipment set." end
             local item={kind="set",name=decode64(encoded),icon=tonumber(icon),members={}}
@@ -200,7 +257,26 @@ local function syncSets(detachDeleted)
         end
     end
 end
-local function entryInfo(item)
+-- Ties retain insertion order. An unknown count makes the total unknown.
+local function combined(item)
+    local total,best,highest,known=0,item.id,-1,true
+    for i=0,#item.alts do
+        local id=i==0 and item.id or item.alts[i]
+        local n=count(id,false,true)
+        if n then
+            total=total+n
+            if n>highest then highest,best=n,id end
+        else known=false end
+    end
+    return known and total or nil,best
+end
+local function entryInfo(item,best)
+    if item.alts then
+        if not best then best=select(2,combined(item)) end
+        local name,icon=info(best)
+        return item.alias or name,icon
+    end
+    if item.kind=="category" then return item.name,MEDIA.."arrow.tga" end
     if item.kind=="set" then return "Set: "..item.name,item.icon or ICON end
     return info(item.id)
 end
@@ -301,6 +377,10 @@ local function setProgress(item)
 end
 local function progress(item)
     if item.kind=="set" then return setProgress(item) end
+    if item.alts then
+        local total,best=combined(item)
+        return total,item.goal,best
+    end
     -- Charged items use remaining charges; ordinary items use their quantity.
     return count(item.id, false, true),item.goal
 end
@@ -452,10 +532,99 @@ local function flatScroll(parent,w,h)
     sf:SetScript("OnMouseWheel",function(self,d) self:SetVerticalScroll(math.max(0,math.min(self:GetVerticalScrollRange(),self:GetVerticalScroll()-d*ROW_STEP*2))) end)
     bar:Hide(); sf.bar=bar; return sf
 end
+-- A category owns the next size entries. Old item arrays need no conversion.
+local prompt
+local function collapsed(item,editor)
+    local state=editor and char.editorClosed or char.panelClosed
+    return state[item.categoryID]
+end
+local function toggleCategory(item,editor)
+    if dragIndex then return end
+    if config and config.activeEdit then config.activeEdit:ClearFocus() end
+    local state=editor and char.editorClosed or char.panelClosed
+    state[item.categoryID]=not state[item.categoryID] or nil
+    GameTooltip:Hide()
+    refresh()
+end
+local function visibleRows(editor)
+    local rows,parents={},{}
+    local header,last
+    for i,item in ipairs(items()) do
+        if item.kind=="category" then
+            if not item.categoryID then
+                db.nextCategoryID=(db.nextCategoryID or 0)+1
+                item.categoryID=db.nextCategoryID
+            end
+            header,last=i,i+item.size
+            if editor or item.size>0 then rows[#rows+1]=i end
+        else
+            if last and i>last then header=nil end
+            parents[i]=header
+            if not header or not (collapsed(items()[header],editor) or (editor and dragIndex==header)) then
+                rows[#rows+1]=i
+            end
+        end
+    end
+    return rows,parents
+end
+local function removeEntry(index)
+    local parent=config.parents[index]
+    if parent then items()[parent].size=items()[parent].size-1 end
+    return table.remove(items(),index)
+end
+local function insertEntry(item,header,position)
+    local list=items()
+    local index=#list+1
+    if header then
+        local group=list[header]
+        group.size=group.size+1
+        char.editorClosed[group.categoryID]=nil
+        index=header+group.size
+    end
+    index=position or index
+    table.insert(list,index,item)
+    return index
+end
+local function reveal(index,focus,keepPosition)
+    local parent=config.parents[index]
+    if parent and collapsed(items()[parent],true) then
+        char.editorClosed[items()[parent].categoryID]=nil
+        refresh()
+    end
+    for pos,i in ipairs(config.visible) do
+        if index==i then
+            local offset=configRows[pos].offset
+            if keepPosition then
+                offset=math.min(offset,math.max(config.scroll:GetVerticalScroll(),offset+ROW_STEP-config.scroll:GetHeight()))
+            end
+            config.scroll:SetVerticalScroll(math.min(offset,math.max(0,config.contentHeight-config.scroll:GetHeight())))
+            if focus then configRows[pos].goal:SetFocus() end
+            return
+        end
+    end
+end
 local function tooltip(f,item)
     if not item then return end
     GameTooltip:SetOwner(f,"ANCHOR_RIGHT")
-    if item.kind=="set" then
+    if item.kind=="category" then
+        GameTooltip:SetText(item.name)
+        for i=f.index+1,f.index+item.size do
+            local member=items()[i]
+            local n,goal=progress(member)
+            local r,g,b=colorCount(n,goal)
+            GameTooltip:AddDoubleLine(entryInfo(member),(n or "?").."/"..goal,r,g,b,r,g,b)
+        end
+    elseif item.alts then
+        local total,goal,best=progress(item)
+        GameTooltip:SetText((entryInfo(item,best)))
+        GameTooltip:AddLine("Alternatives - "..(total or "?").."/"..goal.." available",.8,.8,.8)
+        for _,id in ipairs(optionIDs(item)) do
+            local name,icon=info(id)
+            local n=count(id,false,true)
+            local r,g,b=colorCount(n,1)
+            GameTooltip:AddDoubleLine("|T"..icon..":14|t "..name,tostring(n or "?"),r,g,b,r,g,b)
+        end
+    elseif item.kind=="set" then
         local n,total,states=setProgress(item)
         GameTooltip:SetText("Set: "..item.name)
         GameTooltip:AddLine("Equipment set - "..(n and tostring(n) or "?").."/"..total.." available",.8,.8,.8)
@@ -476,7 +645,7 @@ local function cursorEntry()
         if setID~=nil then return "set",setID end
     elseif kind=="item" then
         id=tonumber(id) or (type(link)=="string" and tonumber(link:match("item:(%d+)")))
-        if validPair(id,1) then return "item",id end
+        if validPair(id,1) then return "item",id,link end
     end
 end
 local function duplicateSet(item,id,snapshot)
@@ -488,6 +657,66 @@ local function canDrop(f)
     return db and f and f:IsShown() and f.listPage:IsShown() and not f.menu:IsShown()
         and not f.prompt:IsShown() and not f.deletePrompt:IsShown() and not f.exportPrompt:IsShown()
 end
+local addOption
+-- Resolve both the preview and the actual drop from the same scroll coordinates.
+-- Return a highlighted row, category index, insertion index and line offset.
+local function dropLocation(f,kind,receiver)
+    local row,x,pos
+    if f.rowAt and f.scroll:IsMouseOver() then
+        local cx,cy=GetCursorPosition()
+        local scale=f.scroll:GetEffectiveScale()
+        x=cx/scale
+        pos=f.scroll:GetTop()-cy/scale+f.scroll:GetVerticalScroll()
+        local slot=math.floor(pos/ROW_STEP)
+        row=f.rowAt[slot]
+        if not row and f.detailEnd==slot and pos%ROW_STEP>=28 then
+            row=f.detailOwner
+            return nil,f.parents[row.index],row.index+1,(slot+1)*ROW_STEP
+        end
+    end
+    local control=receiver and (receiver.categoryRow or receiver.optionRow or receiver)
+    if not row and control and control.item and control.index then row=control; pos=nil end
+    if not row or not row.item then return end
+    local i=row.index
+    local category=row.item.kind=="category"
+    local parent=f.parents[i]
+    if pos then
+        local dy=pos-row.offset
+        if dy<6 then return nil,parent,i,row.offset end
+        if dy>=28 and row~=f.detailOwner then
+            local after=i+1
+            if category then
+                if collapsed(row.item,true) then after=after+row.item.size
+                else parent=i end
+            end
+            return nil,parent,after,row.offset+ROW_STEP
+        end
+    end
+    if category then return row,i end
+    if kind=="item" and not row.item.kind then
+        if receiver and receiver.optionRow==row then return row end
+        local left,right=row.iconButton:GetLeft(),row.plus:GetRight()
+        if x and left and right and x>=left and x<=right then return row end
+    end
+end
+local function showInsertion(f,offset)
+    if not offset then
+        if f.insertLine then f.insertLine:Hide() end
+        return
+    end
+    local line=f.insertLine
+    if not line then
+        line=CreateFrame("Frame",nil,f)
+        line:SetFrameLevel(f:GetFrameLevel()+34); line:EnableMouse(false)
+        local red,green,blue=colorCount(1,1)
+        background(line,red,green,blue,1)
+        f.insertLine=line
+    end
+    local y=math.max(0,math.min(f.scroll:GetHeight()-3,offset-f.scroll:GetVerticalScroll()-2))
+    line:ClearAllPoints()
+    line:SetPoint("TOPLEFT",f.scroll,"TOPLEFT",0,-y)
+    line:SetSize(f.scroll:GetWidth(),3); line:Show()
+end
 local function dropFeedback(f)
     local kind,id
     if canDrop(f) and not dragIndex and f:IsMouseOver() then kind,id=cursorEntry() end
@@ -497,8 +726,26 @@ local function dropFeedback(f)
         if kind~="set" or (snapshot and #snapshot.members>0) then
             state="new"
             for _,item in ipairs(items()) do
-                if (kind=="item" and item.kind~="set" and item.id==id) or (kind=="set" and duplicateSet(item,id,snapshot)) then state="duplicate"; break end
+                if (kind=="item" and hasItem(item,id)) or (kind=="set" and duplicateSet(item,id,snapshot)) then state="duplicate"; break end
             end
+        end
+    end
+    local target,header,position,offset
+    if state then target,header,position,offset=dropLocation(f,kind) end
+    showInsertion(f,state=="new" and offset)
+    if f.optionTarget~=target or f.optionID~=id or f.dropState~=state then
+        local old=f.optionTarget
+        if old then
+            old.dragBorder:Hide(); old.dragBorder:SetBackdropBorderColor(.95,.75,.38,1)
+            if GameTooltip:IsOwned(old) then GameTooltip:Hide() end
+        end
+        f.optionTarget=target; f.optionID=id
+        if target then
+            local red,green,blue=colorCount(state=="new" and 2 or 1,2)
+            target.dragBorder:SetBackdropBorderColor(red,green,blue,1); target.dragBorder:Show()
+            GameTooltip:SetOwner(target,"ANCHOR_RIGHT")
+            GameTooltip:SetText(state=="duplicate" and "Already in this list" or (header and "Add to category" or "Add as alternative"),red,green,blue)
+            GameTooltip:AddLine((kind=="set" and "Equipment set" or info(id)).."  /  "..entryInfo(target.item),1,1,1); GameTooltip:Show()
         end
     end
     if state==f.dropState then return end
@@ -509,11 +756,47 @@ local function dropFeedback(f)
     end
     f.dropBorder:SetShown(state~=nil)
 end
-local function receive()
-    if not canDrop(config) then return end
-    local kind,id=cursorEntry()
-    if kind=="item" then addItem(id); ClearCursor()
-    elseif kind=="set" and addSet(id) then ClearCursor() end
+-- Report the existing entry's location, regardless of where the item was dropped.
+local function reportDuplicateDrop(id,link)
+    local list=items()
+    for i,item in ipairs(list) do
+        if hasItem(item,id) then
+            if type(link)~="string" or not link:find("|Hitem:",1,true) then
+                local name,_,cached=info(id)
+                link=cached or ("|Hitem:"..id.."|h["..name.."]|h")
+            end
+            local r,g,b=colorCount(1,1)
+            local tag=string.format("|cff%02x%02x%02x[Composed]|r",math.floor(r*255+.5),math.floor(g*255+.5),math.floor(b*255+.5))
+            local function grey(text) return "|cffa6a6a6"..text.."|r" end
+            local function white(text) return "|cffffffff"..text.."|r" end
+            -- Strip the quality color while preserving the item's hyperlink.
+            link=link:gsub("|c%x%x%x%x%x%x%x%x",""):gsub("|r","")
+            local where=white(profile().name)
+            local parent=config.parents[i]
+            if item.alts then
+                where=where..grey(" as an alternative for ")..white(entryInfo(item))
+            elseif parent then
+                where=where..grey(" under ")..white(list[parent].name)
+            end
+            print(tag..grey(" : ")..white(link)..grey(" is already in ")..where)
+            return true
+        end
+    end
+end
+local function receive(self)
+    if not canDrop(config) or dragIndex then return end
+    local kind,id,link=cursorEntry()
+    local target,header,position=dropLocation(config,kind,self)
+    if kind=="item" then
+        local duplicate=reportDuplicateDrop(id,link)
+        if target and not header then
+            if not duplicate then
+                local ok,err=addOption(target.item,id)
+                if not ok then print("Composed: "..err) end
+            end
+        else addItem(id,header,position) end
+        ClearCursor()
+    elseif kind=="set" and addSet(id,header,position) then ClearCursor() end
     dropFeedback(config)
 end
 local function enableDrop(f)
@@ -525,6 +808,78 @@ local function commit(e)
     local n = safeNumber(e:GetText(),item.goal,1,99999)
     item.goal = n; e:SetText(tostring(n)); refreshCounts()
 end
+local expanded
+local function expandOptions(item)
+    if config.activeEdit then config.activeEdit:ClearFocus() end
+    expanded=item
+    refresh()
+    if item then
+        for _,row in ipairs(configRows) do
+            if row.item==item then
+                local offset=config.scroll:GetVerticalScroll()
+                local bottom=row.offset+(#item.alts+2)*ROW_STEP
+                config.scroll:SetVerticalScroll(math.min(row.offset,math.max(offset,bottom-config.scroll:GetHeight())))
+                break
+            end
+        end
+    end
+end
+addOption=function(item,id)
+    if not validPair(id,1) then return false,"Enter an item ID or Shift-click a link." end
+    local found=false
+    for _,entry in ipairs(items()) do
+        if entry==item then found=true end
+        if hasItem(entry,id) then return false,"That item is already in this list." end
+    end
+    if not found or item.kind or dragIndex then return false,"Select an item in the current list." end
+    item.alts=item.alts or {}
+    table.insert(item.alts,id)
+    expandOptions(item)
+    return true
+end
+local function removeOption(item,pos)
+    if pos==1 then item.id=table.remove(item.alts,1)
+    else table.remove(item.alts,pos-1) end
+    if #item.alts==0 then item.alts=nil; item.alias=nil; expanded=nil end
+    refresh()
+end
+-- Detail rows are editor-only. They never take list slots or affect category sizes.
+local details={}
+local function showOptions(parent,offset)
+    for _,row in ipairs(details) do row:Hide() end
+    if not parent then return 0 end
+    local item=parent.item
+    local ids=optionIDs(item)
+    for i=1,#ids+1 do
+        local row=details[i]
+        if not row then
+            row=CreateFrame("Frame",nil,config.child); details[i]=row
+            row:SetSize(548,34); background(row,.085,.085,.085,1); enableDrop(row)
+            row.icon=row:CreateTexture(nil,"ARTWORK"); row.icon:SetSize(22,22); row.icon:SetPoint("LEFT",61,0)
+            row.name=label(row,""); row.name:SetPoint("LEFT",91,0); row.name:SetWidth(275); row.name:SetWordWrap(false)
+            row.have=label(row,""); row.have:SetPoint("LEFT",379,0); row.have:SetWidth(56); row.have:SetJustifyH("CENTER")
+            row.remove=closeButton(row,24,24,function() removeOption(row.owner,row.pos) end,14)
+            row.remove:SetPoint("RIGHT",-7,0); enableDrop(row.remove)
+            row.add=button(row,"+ Add alternative",138,24,function() prompt("alternative",row.owner) end)
+            row.add:SetPoint("LEFT",61,0)
+            row.rename=button(row,"Display name",112,24,function() prompt("alias",row.owner) end)
+            row.rename:SetPoint("LEFT",row.add,"RIGHT",6,0)
+            enableDrop(row.add); enableDrop(row.rename)
+            row:SetScript("OnEnter",function(self) if self.id then tooltip(self,{id=self.id}) end end)
+            row:SetScript("OnLeave",function() GameTooltip:Hide() end)
+        end
+        row.pos=i; row.owner=item; row.id=ids[i]
+        row:ClearAllPoints(); row:SetPoint("TOPLEFT",0,-offset-(i-1)*ROW_STEP)
+        local member=row.id~=nil
+        row.add:SetShown(not member); row.rename:SetShown(not member)
+        row.icon:SetShown(member); row.name:SetShown(member); row.have:SetShown(member); row.remove:SetShown(member)
+        if member then
+            local name,icon=info(row.id); row.name:SetText(name); row.icon:SetTexture(icon)
+        end
+        row:Show()
+    end
+    return (#ids+1)*ROW_STEP
+end
 local function makeRow(parent, index)
     local r = CreateFrame("Frame",nil,parent); r:SetHeight(34); enableDrop(r)
     r.bg = background(r,.115,.115,.115,.95)
@@ -535,20 +890,48 @@ local function makeRow(parent, index)
     r.handle:SetScript("OnDragStart",function()
         if not r.item then return end
         if config.activeEdit then config.activeEdit:ClearFocus() end
+        if expanded then
+            local diff=r.offset-(index-1)*ROW_STEP
+            expanded=nil
+            config.scroll:SetVerticalScroll(math.max(0,config.scroll:GetVerticalScroll()-diff))
+        end
         dragIndex=r.index; dragList=items()
         local _,cy=GetCursorPosition(); local scale=config.scroll:GetEffectiveScale()
-        dragGrab=math.max(0,math.min(34,config.scroll:GetTop()-cy/scale+config.scroll:GetVerticalScroll()-(r.index-1)*ROW_STEP))
-        r.bg:SetColorTexture(.25,.25,.25,1); r.dragBorder:Show(); GameTooltip:Hide()
+        dragGrab=math.max(0,math.min(34,config.scroll:GetTop()-cy/scale+config.scroll:GetVerticalScroll()-(index-1)*ROW_STEP))
+        GameTooltip:Hide(); refresh()
     end)
     r.handle:SetScript("OnDragStop",function() if stopDrag then stopDrag() end end)
-    r.handle:SetScript("OnEnter",function(self) if dragIndex then return end; GameTooltip:SetOwner(self,"ANCHOR_RIGHT"); GameTooltip:SetText("Drag to reorder"); GameTooltip:Show() end)
+    r.handle:SetScript("OnEnter",function(self) if dragIndex then return end; GameTooltip:SetOwner(self,"ANCHOR_RIGHT"); GameTooltip:SetText("Drag to reorder"); if config.parents[r.index] then GameTooltip:AddLine("Right-click to move out of category.") end; GameTooltip:Show() end)
     r.handle:SetScript("OnLeave",function() GameTooltip:Hide() end)
     r.handle:SetScript("OnReceiveDrag",receive)
     r.iconButton = CreateFrame("Button",nil,r); r.iconButton:SetSize(26,26); r.iconButton:SetPoint("LEFT",r.handle,"RIGHT",3,0)
     r.icon = r.iconButton:CreateTexture(nil,"ARTWORK"); r.icon:SetAllPoints(); r.icon:SetTexCoord(.07,.93,.07,.93)
-    r.iconButton:SetScript("OnEnter",function(self) if r.item then tooltip(self,r.item) end end)
-    r.iconButton:SetScript("OnLeave",function() GameTooltip:Hide() end)
-    r.iconButton:SetScript("OnReceiveDrag",receive)
+    r.iconButton:SetScript("OnEnter",function(self)
+        if r.item and not dragIndex and cursorEntry()~="item" then tooltip(self,r.item) end
+    end)
+    r.iconButton:SetScript("OnLeave",function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
+    r.iconButton.optionRow=r; enableDrop(r.iconButton)
+    r.nameDrop=CreateFrame("Frame",nil,r)
+    r.nameDrop:SetPoint("LEFT",r.iconButton,"RIGHT",0,0); r.nameDrop:SetHeight(34)
+    r.nameDrop.optionRow=r; enableDrop(r.nameDrop)
+    r.plus=button(r,"+",24,24,function() prompt("alternative",r.item) end)
+    r.plus:SetPoint("LEFT",343,0); r.plus:Hide(); r.plus.optionRow=r; enableDrop(r.plus)
+    r.plus:HookScript("OnEnter",function(self)
+        GameTooltip:SetOwner(self,"ANCHOR_RIGHT"); GameTooltip:SetText("Add alternative")
+        GameTooltip:AddLine("Drop an item onto the icon or name to add an alternative.",.8,.8,.8); GameTooltip:Show()
+    end)
+    r.plus:HookScript("OnLeave",function() GameTooltip:Hide() end)
+    r.options=button(r,"",45,24,function()
+        if expanded==r.item then expandOptions(nil) else expandOptions(r.item) end
+    end)
+    r.options:SetPoint("LEFT",292,0); r.options.optionRow=r; enableDrop(r.options)
+    r.nameDrop:SetPoint("RIGHT",r.options,"LEFT",0,0)
+    r.options:HookScript("OnEnter",function(self)
+        GameTooltip:SetOwner(self,"ANCHOR_RIGHT")
+        GameTooltip:SetText(expanded==r.item and "Hide alternatives" or "Show alternatives")
+        GameTooltip:Show()
+    end)
+    r.options:HookScript("OnLeave",function() GameTooltip:Hide() end)
     r.name = label(r,""); r.name:SetPoint("LEFT",r.iconButton,"RIGHT",8,0); r.name:SetWidth(245); r.name:SetWordWrap(false)
     r.have = label(r,""); r.have:SetWidth(56); r.have:SetJustifyH("CENTER")
     r.goal = edit(r,60,24); r.goal:SetNumeric(true); r.goal:SetMaxLetters(5); enableDrop(r.goal)
@@ -559,7 +942,8 @@ local function makeRow(parent, index)
     r.remove = closeButton(r,24,24,function()
         if dragIndex then stopDrag() end
         if config.activeEdit then config.activeEdit:ClearFocus() end
-        table.remove(items(),r.index); refresh()
+        if expanded==r.item then expanded=nil end
+        removeEntry(r.index); refresh()
     end,14); r.remove:SetPoint("RIGHT",-7,0); r.remove:SetScript("OnReceiveDrag",receive)
     r.remove:SetScript("OnEnter",function(self)
         self:SetBackdropColor(.105,.105,.105,1)
@@ -583,6 +967,27 @@ local function makeRow(parent, index)
     r.goal:SetPoint("RIGHT",r.remove,"LEFT",-6,0)
     r.setGoal:SetPoint("CENTER",r.goal,"CENTER",0,0)
     r.have:SetPoint("RIGHT",r.goal,"LEFT",-16,0)
+    r.header=CreateFrame("Button",nil,r)
+    r.header:SetPoint("LEFT",30,0); r.header:SetSize(343,32)
+    r.header:SetScript("OnClick",function() toggleCategory(r.item,true) end)
+    r.header:SetScript("OnEnter",function(self)
+        if dragIndex or cursorEntry() then return end
+        GameTooltip:SetOwner(self,"ANCHOR_RIGHT"); GameTooltip:SetText(r.item.name)
+        GameTooltip:AddLine("Click to collapse or expand. Drop items here to group them.",.8,.8,.8)
+        GameTooltip:AddLine("Removing the category keeps its items.",.8,.8,.8); GameTooltip:Show()
+    end)
+    r.header:SetScript("OnLeave",function(self) if GameTooltip:IsOwned(self) then GameTooltip:Hide() end end)
+    r.rename=button(r,"Rename",60,24,function() prompt("editCategory",r.item) end)
+    r.rename:SetPoint("CENTER",r.goal)
+    for _,control in ipairs({r.header,r.rename,r.handle,r.remove}) do control.categoryRow=r; enableDrop(control) end
+    r.handle:RegisterForClicks("RightButtonUp")
+    r.handle:SetScript("OnClick",function()
+        local parent=config.parents[r.index]
+        if not parent or dragIndex then return end
+        if config.activeEdit then config.activeEdit:ClearFocus() end
+        local item=removeEntry(r.index)
+        table.insert(items(),parent+items()[parent].size+1,item); refresh()
+    end)
     r.index=index; return r
 end
 -- Auction searching: prefer the public Auctionator integration when present,
@@ -593,21 +998,30 @@ local function auctionOpen()
 end
 local function searchAuction(item)
     if not item or item.kind=="set" or not auctionOpen() then return end
-    local name=getInfo and getInfo(item.id)
+    local id=item.alts and select(2,combined(item)) or item.id
+    local name=getInfo and getInfo(id)
     if secret(name) or type(name)~="string" or name=="" then
-        info(item.id); print("Composed: Item data is still loading. Click again in a moment."); return
+        info(id); print("Composed: Item data is still loading. Click again in a moment."); return
     end
     local query=name
+    local names={name}
+    if item.alts then
+        for _,other in ipairs(optionIDs(item)) do
+            local value=getInfo(other)
+            if secret(value) or type(value)~="string" or value=="" then info(other)
+            elseif other~=id then names[#names+1]=value end
+        end
+    end
     local api=Auctionator and Auctionator.API and Auctionator.API.v1
     -- Auctionator's exact-search API adds its own exact-match encoding.
     -- Passing literal quotes to MultiSearch can break the search.
     if api and type(api.MultiSearchExact)=="function" then
-        local ok,result=pcall(api.MultiSearchExact,"Composed",{name})
+        local ok,result=pcall(api.MultiSearchExact,"Composed",names)
         if ok and result~=false then return end
     end
     -- Keep older Auctionator versions functional if exact search is unavailable.
     if api and type(api.MultiSearch)=="function" then
-        local ok,result=pcall(api.MultiSearch,"Composed",{name})
+        local ok,result=pcall(api.MultiSearch,"Composed",names)
         if ok and result~=false then return end
     end
     if AuctionFrame and AuctionFrame:IsVisible() and BrowseName then
@@ -636,22 +1050,48 @@ local function searchAuction(item)
     end
     print("Composed: This auction house interface is not supported yet.")
 end
+local function highlightGroup(header,show)
+    for _,row in ipairs(displayRows) do
+        if row.parentIndex==header or row.index==header then row.hover:SetShown(show) end
+    end
+end
 local function makeDisplayRow()
     local r=CreateFrame("Button",nil,panel); r:SetSize(206,25)
     r.icon=r:CreateTexture(nil,"ARTWORK"); r.icon:SetSize(23,23); r.icon:SetPoint("LEFT",0,0); r.icon:SetTexCoord(.07,.93,.07,.93)
     r.name=label(r,"","small"); r.name:SetPoint("LEFT",r.icon,"RIGHT",5,0); r.name:SetWidth(119); r.name:SetWordWrap(false)
     r.count=label(r,"","small"); r.count:SetPoint("RIGHT",-3,0); r.count:SetWidth(56); r.count:SetJustifyH("RIGHT")
     r.hover=r:CreateTexture(nil,"BACKGROUND"); r.hover:SetAllPoints(); r.hover:SetColorTexture(1,1,1,.065); r.hover:Hide()
+    r.band=background(r,1,1,1,.06)
+    -- Two overlapping tiles mark interchangeable items without taking name space.
+    r.tiles={}
+    for i=1,2 do
+        local tile=r:CreateTexture(nil,"OVERLAY",nil,i*2)
+        tile:SetPoint("BOTTOMRIGHT",r.icon,"BOTTOMRIGHT",i*3-5,4-i*3)
+        tile:SetSize(9,8); tile:SetColorTexture(.04,.04,.04,1)
+        local face=r:CreateTexture(nil,"OVERLAY",nil,i*2+1)
+        face:SetPoint("CENTER",tile); face:SetSize(7,6); face:SetColorTexture(.95,.95,.95,1)
+        table.insert(r.tiles,tile); table.insert(r.tiles,face)
+    end
     r:RegisterForClicks("LeftButtonUp")
-    r:SetScript("OnClick",function(self) searchAuction(self.item) end)
+    r:SetScript("OnClick",function(self)
+        if self.item.kind=="category" then toggleCategory(self.item,false) else searchAuction(self.item) end
+    end)
     r:SetScript("OnEnter",function(self)
         if not self.item then return end
+        if self.item.kind=="category" then
+            highlightGroup(self.index,true)
+            if collapsed(self.item,false) then tooltip(self,self.item) end
+            return
+        end
         tooltip(self,self.item)
         if self.item.kind~="set" and auctionOpen() then
             self.hover:Show(); GameTooltip:AddLine("Click to search the Auction House",.72,.82,1); GameTooltip:Show()
         end
     end)
-    r:SetScript("OnLeave",function(self) self.hover:Hide(); GameTooltip:Hide() end)
+    r:SetScript("OnLeave",function(self)
+        if self.item and self.item.kind=="category" then highlightGroup(self.index,false) end
+        self.hover:Hide(); GameTooltip:Hide()
+    end)
     r:SetScript("OnHide",function(self) self.hover:Hide() end)
     return r
 end
@@ -665,7 +1105,7 @@ local function panelCapacity(rowHeight)
 end
 local function updateDisplay()
     if not panel then return end
-    local list=items(); local rowHeight=math.max(db.iconSize+4,db.fontSize+6)
+    local list,parents=visibleRows(false); local rowHeight=math.max(db.iconSize+4,db.fontSize+6)
     local per=panelCapacity(rowHeight); local cols=math.max(1,math.ceil(#list/per)); local rows=math.min(#list,per)
     local colWidth=math.max(212,db.iconSize+db.fontSize*13+44)
     panel:SetSize(cols*colWidth+12,math.max(57,rows*rowHeight+38))
@@ -673,77 +1113,157 @@ local function updateDisplay()
     panel:SetBackdropBorderColor(db.border[1],db.border[2],db.border[3],db.borderAlpha)
     panel.title:SetText(profile().name); panel.empty:SetShown(#list==0)
     local zoom=db.iconZoom/100
-    for i,item in ipairs(list) do
+    for i,index in ipairs(list) do
+        local item=items()[index]
         local r=displayRows[i] or makeDisplayRow(); displayRows[i]=r
-        if r.item~=item then r.hover:Hide() end
+        r.hover:Hide()
+        r.index=index; r.parentIndex=parents[index]
+        local header=item.kind=="category"
+        r.band:SetShown(header)
+        for _,tile in ipairs(r.tiles) do tile:SetShown(item.alts~=nil) end
         r.item=item; r:ClearAllPoints(); r:SetPoint("TOPLEFT",panel,"TOPLEFT",8+math.floor((i-1)/per)*colWidth,-32-((i-1)%per)*rowHeight)
         r:SetSize(colWidth-6,rowHeight); r.icon:SetSize(db.iconSize,db.iconSize); r.icon:SetTexCoord(zoom,1-zoom,zoom,1-zoom)
         local countWidth=math.max(56,db.fontSize*6)
         r.count:SetWidth(countWidth); r.name:SetWidth(math.max(30,colWidth-6-db.iconSize-countWidth-13))
         local font,_,flags=r.name:GetFont(); if font then r.name:SetFont(font,db.fontSize,flags) end
         font,_,flags=r.count:GetFont(); if font then r.count:SetFont(font,db.fontSize,flags) end
-        local name,icon=entryInfo(item); r.name:SetText(name); r.icon:SetTexture(icon); r:Show()
+        local name,icon=entryInfo(item); r.name:SetText(name); r.icon:SetTexture(icon)
+        r.icon:SetRotation(header and collapsed(item,false) and math.pi/2 or 0)
+        if header then r.icon:SetTexCoord(0,1,0,1) end
+        r:Show()
     end
-    for i=#list+1,#displayRows do displayRows[i]:Hide(); displayRows[i].item=nil end
+    for i=#list+1,#displayRows do displayRows[i]:Hide(); displayRows[i].item=nil; displayRows[i].index=nil; displayRows[i].parentIndex=nil end
+    for i=1,#list do
+        local r=displayRows[i]
+        if r.item.kind=="category" and r:IsVisible() and r:IsMouseOver() then
+            highlightGroup(r.index,true)
+            if collapsed(r.item,false) then tooltip(r,r.item) end
+        end
+    end
 end
 refreshCounts=function()
     if not db then return end
-    local list=items(); local ready=0
-    for i,item in ipairs(list) do
-        local n,goal=progress(item); if n and goal>0 and n>=goal then ready=ready+1 end
-        local r=displayRows[i]
-        if r and r.item==item then
-            r.count:SetText((n and tostring(n) or "?").."/"..goal); r.count:SetTextColor(colorCount(n,goal)); r.name:SetTextColor(colorCount(n,goal))
-        end
-        r=configRows[i]
-        if r and r.item==item then
-            r.have:SetText(n and tostring(n) or "?"); r.have:SetTextColor(colorCount(n,goal)); r.name:SetTextColor(colorCount(n,goal))
-            if item.kind=="set" then r.setGoal:SetText(tostring(goal)) end
+    local ready,total=0,0
+    local counts,goals,best={},{},{}
+    local header,last
+    for i,item in ipairs(items()) do
+        if item.kind=="category" then
+            header,last=i,i+item.size
+            counts[i],goals[i]=0,item.size
+        else
+            total=total+1
+            local n,goal,chosen=progress(item)
+            if item.alts then best[i]=chosen end
+            counts[i],goals[i]=n,goal
+            if n and goal>0 and n>=goal then
+                ready=ready+1
+                if header and i<=last then counts[header]=counts[header]+1 end
+            end
         end
     end
-    if panel then panel.status:SetText(ready.."/"..#list.." ready") end
-    if config then config.status:SetText(ready.." of "..#list.." items ready") end
+    for _,r in ipairs(displayRows) do
+        if r.item then
+            local n,goal=counts[r.index],goals[r.index]
+            if r.item.alts then
+                local name,icon=entryInfo(r.item,best[r.index])
+                r.name:SetText(name); r.icon:SetTexture(icon)
+                if GameTooltip:IsOwned(r) then
+                    tooltip(r,r.item)
+                    if auctionOpen() then GameTooltip:AddLine("Click to search the Auction House",.72,.82,1); GameTooltip:Show() end
+                end
+            end
+            r.count:SetText((n or "?").."/"..goal)
+            r.count:SetTextColor(colorCount(n,goal)); r.name:SetTextColor(colorCount(n,goal))
+            if r.item.kind=="category" and GameTooltip:IsOwned(r) then tooltip(r,r.item) end
+        end
+    end
+    for _,r in ipairs(configRows) do
+        if r.item then
+            local n,goal=counts[r.index],goals[r.index]
+            if r.item.alts then
+                local name,icon=entryInfo(r.item,best[r.index])
+                r.name:SetText(name); r.icon:SetTexture(icon)
+            end
+            r.have:SetText(r.item.kind=="category" and n.."/"..goal or tostring(n or "?"))
+            r.have:SetTextColor(colorCount(n,goal)); r.name:SetTextColor(colorCount(n,goal))
+            if r.item.kind=="set" then r.setGoal:SetText(tostring(goal)) end
+        end
+    end
+    for _,row in ipairs(details) do
+        if row.id and row:IsShown() then
+            local n=count(row.id,false,true)
+            row.have:SetText(tostring(n or "?")); row.have:SetTextColor(colorCount(n,1))
+            row.name:SetTextColor(colorCount(n,1))
+        end
+    end
+    if panel then panel.status:SetText(ready.."/"..total.." ready") end
+    if config then config.status:SetText(ready.." of "..total.." items ready") end
 end
 renderConfig=function()
     if not config then return end
-    local list=items()
+    local list,parents=visibleRows(true)
+    config.visible,config.parents=list,parents
     config.profileButton:SetText(profile().name)
     config.bank:SetChecked(db.includeBank)
-    config.child:SetHeight(math.max(1,#list*36)); config.empty:SetShown(#list==0)
-    for i,item in ipairs(list) do
+    config.empty:SetShown(#list==0)
+    local offset=0
+    config.rowAt={}
+    config.detailOwner=nil; config.detailEnd=nil
+    showOptions(nil)
+    for i,index in ipairs(list) do
+        local item=items()[index]
+        local header=item.kind=="category"
         local r=configRows[i] or makeRow(config.child,i); configRows[i]=r
-        r.item=item; r.goal.item=item.kind~="set" and item or nil; r.index=i; r:SetWidth(548); r:ClearAllPoints(); r:SetPoint("TOPLEFT",0,-(i-1)*36)
-        local dragging=dragList==list and dragIndex==i
-        if dragging then r.bg:SetColorTexture(.25,.25,.25,1) else r.bg:SetColorTexture(.115,.115,.115,.95) end
+        r.item=item; r.goal.item=not item.kind and item or nil; r.index=index; r:SetWidth(548); r:ClearAllPoints(); r:SetPoint("TOPLEFT",0,-offset)
+        config.rowAt[offset/ROW_STEP]=r
+        r.offset=offset; offset=offset+ROW_STEP
+        r.plus:Hide()
+        r.name:SetWidth(item.alts and 202 or 245)
+        r.nameDrop:SetShown(not item.kind)
+        r.options:SetShown(item.alts~=nil)
+        if item.alts then
+            r.options:SetText("+"..#item.alts)
+            if item==expanded then
+                offset=offset+showOptions(r,offset)
+                config.detailOwner=r; config.detailEnd=offset/ROW_STEP-1
+            end
+        end
+        r.header:SetShown(header); r.rename:SetShown(header); r.iconButton:EnableMouse(not header)
+        r.handle:ClearAllPoints(); r.handle:SetPoint("LEFT",parents[index] and 15 or 2,0)
+        r.icon:SetRotation(header and (collapsed(item,true) or dragIndex==index) and math.pi/2 or 0)
+        local dragging=dragList==items() and dragIndex==index
+        if dragging then r.bg:SetColorTexture(.25,.25,.25,1) elseif header then r.bg:SetColorTexture(.18,.18,.18,1) else r.bg:SetColorTexture(.115,.115,.115,.95) end
         r.dragBorder:SetShown(dragging)
         local name,icon=entryInfo(item); r.name:SetText(name); r.icon:SetTexture(icon)
-        r.goal:SetShown(item.kind~="set"); r.setGoal:SetShown(item.kind=="set")
+        r.goal:SetShown(not item.kind); r.setGoal:SetShown(item.kind=="set")
         if item.kind=="set" then r.setGoal:SetText(tostring(#item.members))
-        elseif not r.goal:HasFocus() then r.goal:SetText(tostring(item.goal)) end
+        elseif not header and not r.goal:HasFocus() then r.goal:SetText(tostring(item.goal)) end
         r:Show()
     end
     for i=#list+1,#configRows do
         local r=configRows[i]; r.item=nil; r.goal.item=nil; r:Hide()
     end
-    config.scroll:SetVerticalScroll(math.min(config.scroll:GetVerticalScroll(),math.max(0,#list*36-config.scroll:GetHeight())))
+    config.contentHeight=offset
+    config.child:SetHeight(math.max(1,offset))
+    config.scroll:SetVerticalScroll(math.min(config.scroll:GetVerticalScroll(),math.max(0,offset-config.scroll:GetHeight())))
 end
 refresh=function()
     updateDisplay(); renderConfig(); refreshCounts()
 end
-addItem=function(id)
+addItem=function(id,header,position)
     if dragIndex then stopDrag() end
     if config and config.activeEdit then config.activeEdit:ClearFocus() end
     local list=items()
     for i,item in ipairs(list) do
-        if item.id==id then
-            if config then config.scroll:SetVerticalScroll(math.min((i-1)*36,math.max(0,#list*36-config.scroll:GetHeight()))); if configRows[i] then configRows[i].goal:SetFocus() end end
+        if hasItem(item,id) then
+            reveal(i,true)
             return
         end
     end
-    list[#list+1]={id=id,goal=1}; refresh()
-    if config then config.scroll:SetVerticalScroll(math.max(0,#list*36-config.scroll:GetHeight())); if configRows[#list] then configRows[#list].goal:SetFocus() end end
+    local index=insertEntry({id=id,goal=1},header,position)
+    refresh(); reveal(index,true,position)
 end
-addSet=function(id)
+addSet=function(id,header,position)
     local snapshot=readSet(id)
     if not snapshot or #snapshot.members==0 then print("Composed: This equipment set has no trackable items or is unavailable."); return false end
     if dragIndex then stopDrag() end
@@ -751,33 +1271,66 @@ addSet=function(id)
     local list=items()
     for i,item in ipairs(list) do
         if duplicateSet(item,id,snapshot) then
-            if config then config.scroll:SetVerticalScroll(math.min((i-1)*36,math.max(0,#list*36-config.scroll:GetHeight()))) end
+            reveal(i)
             return true
         end
     end
-    list[#list+1]=snapshot; refresh()
-    if config then config.scroll:SetVerticalScroll(math.max(0,#list*36-config.scroll:GetHeight())) end
+    local index=insertEntry(snapshot,header,position)
+    refresh(); reveal(index,false,position)
     return true
 end
 local function selectProfile(i)
     if dragIndex then stopDrag() end
     if config.activeEdit then config.activeEdit:ClearFocus() end
+    expanded=nil
     char.active=i; char.activeID=db.profiles[i].id; config.menu:Hide(); config.scroll:SetVerticalScroll(0); refresh()
 end
 local function closePrompt(p)
     p.input:ClearFocus(); p.importBox:ClearFocus(); p:Hide()
 end
-local function prompt(mode)
+prompt=function(mode,category)
+    if config.activeEdit then config.activeEdit:ClearFocus() end
+    config.menu:Hide()
+    local grouping=mode=="category" or mode=="editCategory"
     local p=config.prompt; config.deletePrompt:Hide(); config.exportPrompt.input:ClearFocus(); config.exportPrompt:Hide(); p.mode=mode; p.importBox:SetText(""); p.imported=nil
     p.importStatus:SetText("Paste a Composed export to populate this list."); p.importStatus:SetTextColor(.65,.65,.65)
-    p.title:SetText(mode=="new" and "New / Import list" or "Rename list")
+    p.category=category
+    p.nameLabel:SetText(grouping and "Category name" or "List name")
+    p.title:SetText(grouping and (category and "Rename category" or "New category") or (mode=="new" and "New / Import list" or "Rename list"))
     p:SetHeight(mode=="new" and 218 or 142)
     p.importLabel:SetShown(mode=="new"); p.importBox:SetShown(mode=="new"); p.importStatus:SetShown(mode=="new")
-    p.save:SetText(mode=="new" and "Create" or "Save")
-    p.input:SetText(mode=="new" and "" or profile().name); p:Show(); p.input:SetFocus(); p.input:HighlightText()
+    p.save:SetText((mode=="new" or mode=="category") and "Create" or "Save")
+    if mode=="alternative" or mode=="alias" then
+        local adding=mode=="alternative"
+        p.title:SetText(adding and "Add alternative" or "Display name")
+        p.nameLabel:SetText(adding and "Enter an item ID, Shift-click a link or drop an item here" or "Leave blank to show the most abundant item")
+        p.input:SetMaxLetters(adding and 512 or 40)
+        p.input:SetText(adding and "" or category.alias or "")
+        p.save:SetText(adding and "Add" or "Save")
+        p:SetHeight(164); p.importStatus:Show()
+        p.importStatus:ClearAllPoints(); p.importStatus:SetPoint("TOPLEFT",18,-91)
+        p.importStatus:SetText((entryInfo(category)))
+        p:Show(); p.input:SetFocus(); p.input:HighlightText()
+        return
+    end
+    p.importStatus:ClearAllPoints(); p.importStatus:SetPoint("TOPLEFT",18,-149)
+    p.input:SetMaxLetters(40)
+    p.input:SetText(category and category.name or mode=="rename" and profile().name or ""); p:Show(); p.input:SetFocus(); p.input:HighlightText()
 end
 local function savePrompt()
     local p=config.prompt; local name=trim(p.input:GetText())
+    if p.mode=="alternative" or p.mode=="alias" then
+        local err
+        if p.mode=="alternative" then
+            local ok,message=addOption(p.category,tonumber(name:match("item:(%d+)") or name))
+            if not ok then err=message end
+        elseif name~="" and not validName(name) then err="Enter up to 40 characters."
+        else p.category.alias=name~="" and name or nil; refresh() end
+        if err then
+            p.importStatus:SetText(err); p.importStatus:SetTextColor(1,.45,.35); p.input:SetFocus()
+        else closePrompt(p) end
+        return
+    end
     if p.mode=="new" and trim(p.importBox:GetText())~="" and not p.imported then return end
     if not validName(name) then
         if p.mode=="new" then p.importStatus:SetText("Enter a list name (1-40 characters)."); p.importStatus:SetTextColor(1,.45,.35) end
@@ -785,6 +1338,10 @@ local function savePrompt()
     end
     if p.mode=="new" then
         db.nextID=db.nextID+1; db.profiles[#db.profiles+1]={id=db.nextID,name=name,items=p.imported and p.imported.items or {}}; selectProfile(#db.profiles)
+    elseif p.mode=="category" then
+        local index=insertEntry({kind="category",name=name,size=0})
+        refresh(); reveal(index)
+    elseif p.mode=="editCategory" then p.category.name=name; refresh()
     else profile().name=name; refresh() end
     closePrompt(p)
 end
@@ -856,10 +1413,49 @@ local function createAppearance(f,page)
     end
     syncAppearance()
 end
+-- While dragging a header, show its block as one row. Cross other
+-- groups at their midpoint so a header can never split another group.
+local function moveRow(target)
+    local rows,parents=config.visible,config.parents
+    local list=dragList
+    local item=list[dragIndex]
+    local dest=rows[target]
+    if not dest or dest==dragIndex then return end
+    local down=dest>dragIndex
+    if item.kind=="category" then
+        local first=parents[dest] or dest
+        local other=list[first]
+        local width=other.size or 0
+        local shown=width>0 and not collapsed(other,true) and width or 0
+        local offset=dest-first
+        if down and offset<shown/2 or not down and offset>shown/2 then return end
+        local block={}
+        for i=1,item.size+1 do block[i]=table.remove(list,dragIndex) end
+        dragIndex=down and first+width-item.size or first
+        for i,entry in ipairs(block) do table.insert(list,dragIndex+i-1,entry) end
+    else
+        local group=parents[dest]
+        local hit=list[dest]
+        if hit.kind=="category" and parents[dragIndex]~=dest then
+            group=dest
+            if not down then dest=dest+1 end
+        end
+        local owner=group and list[group]
+        removeEntry(dragIndex)
+        if owner then
+            owner.size=owner.size+1
+            char.editorClosed[owner.categoryID]=nil
+        end
+        table.insert(list,dest,item)
+        dragIndex=dest
+    end
+    refresh()
+end
 local function createConfig()
     if config then return end
     config=CreateFrame("Frame","ComposedConfig",UIParent,"BackdropTemplate"); local f=config
-    f:SetSize(600,586); f:SetPoint("CENTER",UIParent,"CENTER",145,0); f:SetFrameStrata("DIALOG"); f:SetClampedToScreen(true)
+    local actionHeight=36
+    f:SetSize(600,586+actionHeight); f:SetPoint("CENTER",UIParent,"CENTER",145,0); f:SetFrameStrata("DIALOG"); f:SetClampedToScreen(true)
     f:SetBackdrop({bgFile=WHITE,edgeFile=WHITE,edgeSize=1}); f:SetBackdropColor(.06,.06,.06,.98); f:SetBackdropBorderColor(.28,.28,.28,1)
     f:SetMovable(true); enableDrop(f)
     f.dropBorder=CreateFrame("Frame",nil,f,"BackdropTemplate"); f.dropBorder:SetAllPoints(); f.dropBorder:SetFrameLevel(f:GetFrameLevel()+35)
@@ -875,7 +1471,7 @@ local function createConfig()
     local close=closeButton(titlebar,24,24,function() f:Hide() end); close:SetPoint("TOPRIGHT",f,"TOPRIGHT",-8,-8)
     tinsert(UISpecialFrames,"ComposedConfig")
     local listPage=CreateFrame("Frame",nil,f); listPage:SetPoint("TOPLEFT",0,-70); listPage:SetPoint("BOTTOMRIGHT",0,0); enableDrop(listPage)
-    local appearance=CreateFrame("Frame",nil,f); appearance:SetPoint("TOPLEFT",0,-75); appearance:SetPoint("BOTTOMRIGHT",0,42); appearance:Hide()
+    local appearance=CreateFrame("Frame",nil,f); appearance:SetPoint("TOPLEFT",0,-75); appearance:SetPoint("BOTTOMRIGHT",0,42+actionHeight); appearance:Hide()
     f.listPage=listPage; f.appearancePage=appearance
     local listTab,configTab
     -- The baseline spans the window, with an opening beneath the active tab.
@@ -889,7 +1485,7 @@ local function createConfig()
     local function showTab(which)
         if dragIndex then stopDrag() end
         if f.activeEdit then f.activeEdit:ClearFocus() end
-        f.rowsBox:ClearFocus(); f.addBox:ClearFocus(); f.menu:Hide(); closePrompt(f.prompt); f.deletePrompt:Hide(); f.exportPrompt.input:ClearFocus(); f.exportPrompt:Hide(); f.dropBorder:Hide(); f.dropState=nil
+        f.rowsBox:ClearFocus(); f.addBox:ClearFocus(); f.menu:Hide(); closePrompt(f.prompt); f.deletePrompt:Hide(); f.exportPrompt.input:ClearFocus(); f.exportPrompt:Hide(); f.dropBorder:Hide(); f.dropState=nil; showInsertion(f,nil)
         listPage:SetShown(which=="list"); appearance:SetShown(which=="config")
         listTab.selected=which=="list"; configTab.selected=which=="config"; listTab:Paint(false); configTab:Paint(false); syncTabLine()
         if which=="config" then syncAppearance() else renderConfig(); refreshCounts() end
@@ -944,6 +1540,8 @@ local function createConfig()
     f.empty=label(listPage,"Your list is empty. Drag an item or set here."); f.empty:SetPoint("CENTER",f.scroll,"CENTER",0,0); f.empty:SetTextColor(.62,.62,.65)
     f.bank=check(listPage,"Include bank",95,function(v) db.includeBank=v; refreshCounts() end); f.bank:SetPoint("BOTTOMRIGHT",-16,12)
     f.status=label(listPage,"","small"); f.status:SetPoint("LEFT",listPage,"BOTTOMLEFT",18,24); f.status:SetTextColor(.65,.75,.65)
+    local category=button(listPage,"+ Category",100,28,function() prompt("category") end)
+    category:SetPoint("TOPLEFT",f.scroll,"BOTTOMLEFT",0,-8); enableDrop(category)
     for _,target in ipairs({f.bank,f.addBox,add,f.scroll.bar}) do enableDrop(target) end
     -- Independent scrollable list selector; buttons are reused on each opening.
     f.menu=CreateFrame("Frame",nil,listPage,"BackdropTemplate"); local m=f.menu; m:SetFrameLevel(f:GetFrameLevel()+20); m:SetPoint("TOPLEFT",f.profileButton,"BOTTOMLEFT",0,-2); m:SetSize(215,204)
@@ -977,8 +1575,17 @@ local function createConfig()
     end
     f.prompt=dialog(440,218); local p=f.prompt
     p.title=label(p,"", "large"); p.title:SetPoint("TOPLEFT",16,-14)
-    local nameLabel=label(p,"List name","small"); nameLabel:SetPoint("TOPLEFT",18,-40)
+    local nameLabel=label(p,"List name","small"); p.nameLabel=nameLabel; nameLabel:SetPoint("TOPLEFT",18,-40)
     p.input=edit(p,404,26); p.input:SetPoint("TOPLEFT",18,-56); p.input:SetMaxLetters(40); p.input:SetScript("OnEnterPressed",savePrompt)
+    local function receiveOption()
+        if p.mode~="alternative" then return end
+        local kind,id,link=cursorEntry()
+        if kind=="item" then
+            reportDuplicateDrop(id,link)
+            p.input:SetText(tostring(id)); ClearCursor(); savePrompt()
+        end
+    end
+    p:SetScript("OnReceiveDrag",receiveOption); p.input:SetScript("OnReceiveDrag",receiveOption)
     p.importLabel=label(p,"Import string (optional)","small"); p.importLabel:SetPoint("TOPLEFT",18,-94)
     p.importBox=edit(p,404,28); p.importBox:SetPoint("TOPLEFT",18,-110)
     p.importStatus=label(p,"Paste a Composed export to populate this list.","small"); p.importStatus:SetPoint("TOPLEFT",18,-149); p.importStatus:SetWidth(404); p.importStatus:SetWordWrap(true)
@@ -987,7 +1594,9 @@ local function createConfig()
         if trim(text)=="" then p.importStatus:SetText("Paste a Composed export to populate this list."); p.importStatus:SetTextColor(.65,.65,.65); p.save:SetText("Create"); return end
         local imported,err=importList(text)
         if imported then
-            p.imported=imported; p.input:SetText(imported.name); p.importStatus:SetText(#imported.items.." items ready to import."); p.importStatus:SetTextColor(.35,.85,.47); p.save:SetText("Import")
+            local count=0
+            for _,entry in ipairs(imported.items) do if entry.kind~="category" then count=count+1 end end
+            p.imported=imported; p.input:SetText(imported.name); p.importStatus:SetText(count.." items ready to import."); p.importStatus:SetTextColor(.35,.85,.47); p.save:SetText("Import")
         else p.importStatus:SetText(err); p.importStatus:SetTextColor(1,.45,.35); p.save:SetText("Import") end
     end)
     p.input:SetScript("OnEscapePressed",function() closePrompt(p) end)
@@ -1012,27 +1621,39 @@ local function createConfig()
         table.remove(db.profiles,char.active); selectProfile(math.max(1,math.min(char.active,#db.profiles))); d:Hide()
     end); yes:SetPoint("BOTTOMRIGHT",-14,12)
     local no=button(d,"Cancel",85,25,function() d:Hide() end); no:SetPoint("RIGHT",yes,"LEFT",-5,0)
-    f:SetScript("OnHide",function() if dragIndex then stopDrag() end; if f.activeEdit then f.activeEdit:ClearFocus() end; f.rowsBox:ClearFocus(); f.addBox:ClearFocus(); closePrompt(p); m:Hide(); d:Hide(); e.input:ClearFocus(); e:Hide(); f.dropBorder:Hide(); f.dropState=nil end)
+    f:SetScript("OnHide",function() if dragIndex then stopDrag() end; if f.activeEdit then f.activeEdit:ClearFocus() end; f.rowsBox:ClearFocus(); f.addBox:ClearFocus(); closePrompt(p); m:Hide(); d:Hide(); e.input:ClearFocus(); e:Hide(); f.dropBorder:Hide(); f.dropState=nil; showInsertion(f,nil) end)
     f:SetScript("OnUpdate",function(self,elapsed)
         dropFeedback(self)
-        if not dragIndex then return end
+        if not dragIndex then
+            local hovered
+            if canDrop(self) and self.scroll:IsMouseOver() then
+                local _,y=GetCursorPosition()
+                local pos=self.scroll:GetTop()-y/self.scroll:GetEffectiveScale()+self.scroll:GetVerticalScroll()
+                local r=self.rowAt and self.rowAt[math.floor(pos/ROW_STEP)]
+                if r and not r.item.kind and pos<r.offset+34 then hovered=r end
+            end
+            if self.hovered and self.hovered~=hovered then self.hovered.plus:Hide() end
+            if hovered then hovered.plus:Show() end
+            self.hovered=hovered
+            return
+        end
         if not IsMouseButtonDown("LeftButton") then stopDrag(); return end
         local _,cy=GetCursorPosition(); cy=cy/f.scroll:GetEffectiveScale(); local top,bottom=f.scroll:GetTop(),f.scroll:GetBottom(); if not top or not bottom then return end
-        local maxScroll=math.max(0,#items()*36-f.scroll:GetHeight()); local offset=f.scroll:GetVerticalScroll()
+        local maxScroll=math.max(0,#f.visible*36-f.scroll:GetHeight()); local offset=f.scroll:GetVerticalScroll()
         if cy>top-18 then offset=math.max(0,offset-elapsed*350) elseif cy<bottom+18 then offset=math.min(maxScroll,offset+elapsed*350) end
         f.scroll:SetVerticalScroll(offset)
         if dragList~=items() or not dragList[dragIndex] then stopDrag(); return end
-        local target=math.max(1,math.min(#dragList,math.floor((top-cy+offset-dragGrab+ROW_STEP/2)/ROW_STEP)+1))
-        if target~=dragIndex then
-            local item=table.remove(dragList,dragIndex); table.insert(dragList,target,item); dragIndex=target
-            refresh()
+        local target=math.max(1,math.min(#f.visible,math.floor((top-cy+offset-dragGrab+ROW_STEP/2)/ROW_STEP)+1))
+        if target~=f.lastDragTarget then
+            f.lastDragTarget=target
+            moveRow(target)
         end
     end)
     f:Hide()
 end
 stopDrag=function()
     if not dragIndex then return end
-    dragIndex=nil; dragGrab=nil; dragList=nil; refresh()
+    config.lastDragTarget=nil; dragIndex=nil; dragGrab=nil; dragList=nil; refresh()
 end
 local function openConfig()
     createConfig(); if not config:IsShown() then renderConfig(); refreshCounts(); config:Show() end
@@ -1125,6 +1746,8 @@ local function init()
     db.autoWrap=db.autoWrap~=false; db.iconSize=safeNumber(db.iconSize,20,12,48); db.iconZoom=safeNumber(db.iconZoom,10,0,25); db.fontSize=safeNumber(db.fontSize,12,8,24)
     -- Keep selection per character, while sharing list definitions across the account.
     ComposedCharacterDB=type(ComposedCharacterDB)=="table" and ComposedCharacterDB or {}; char=ComposedCharacterDB
+    char.editorClosed=type(char.editorClosed)=="table" and char.editorClosed or {}
+    char.panelClosed=type(char.panelClosed)=="table" and char.panelClosed or {}
     char.active=1
     for i,p in ipairs(db.profiles) do if p.id==char.activeID then char.active=i; break end end
     char.activeID=db.profiles[char.active].id
@@ -1132,7 +1755,11 @@ local function init()
     -- Allow standard modified-click item links to populate the optional item-entry box.
     if HandleModifiedItemClick and hooksecurefunc then
         hooksecurefunc("HandleModifiedItemClick",function(link)
-            if config and config:IsShown() and config.addBox:HasFocus() and type(link)=="string" and IsModifiedClick("CHATLINK") then config.addBox:SetText(link) end
+            if config and config:IsShown() and type(link)=="string" and IsModifiedClick("CHATLINK") then
+                local p=config.prompt
+                if p:IsShown() and p.mode=="alternative" and p.input:HasFocus() then p.input:SetText(link)
+                elseif config.addBox:HasFocus() then config.addBox:SetText(link) end
+            end
         end)
     end
     syncSets(); attach()
@@ -1148,7 +1775,7 @@ events:SetScript("OnEvent",function(self,event,arg1)
     elseif event=="PLAYER_LOGIN" or event=="PLAYER_ENTERING_WORLD" then syncSets(); attach(); refreshCounts()
     elseif event=="EQUIPMENT_SETS_CHANGED" then syncSets(true); refresh()
     elseif event=="GET_ITEM_INFO_RECEIVED" then
-        local found=false; for _,item in ipairs(items()) do if item.id==arg1 then found=true; break elseif item.kind=="set" then for _,id in ipairs(item.members) do if id==arg1 then found=true; break end end end end
+        local found=false; for _,item in ipairs(items()) do if hasItem(item,arg1) then found=true; break elseif item.kind=="set" then for _,id in ipairs(item.members) do if id==arg1 then found=true; break end end end end
         if found then refresh() end
     else refreshCounts() end
 end)
