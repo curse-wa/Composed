@@ -1103,15 +1103,62 @@ local function panelCapacity(rowHeight)
     end
     return db.rowsPerColumn
 end
+local visibilityModes={"Never","When not resting","All combat","All instances"}
+local autoActive,expandedOverride,inCombat=false,false,false
+local function updateVisibility(event)
+    if event=="PLAYER_REGEN_DISABLED" then inCombat=true
+    elseif event=="PLAYER_REGEN_ENABLED" then inCombat=false
+    elseif event=="PLAYER_LOGIN" or event=="PLAYER_ENTERING_WORLD" then
+        local fighting=UnitAffectingCombat and UnitAffectingCombat("player")
+        if not secret(fighting) then inCombat=fighting or false end
+    end
+    local mode=db.autoMinimize
+    local active=false
+    if mode==2 and IsResting then active=not IsResting()
+    elseif mode==3 then active=inCombat
+    elseif mode==4 and IsInInstance then active=IsInInstance() end
+    if not active then expandedOverride=false end
+    autoActive=active
+end
+local function minimized()
+    return char.minimized or (autoActive and not expandedOverride)
+end
+local function layoutHeader()
+    local small=minimized()
+    panel.settings:SetShown(not small)
+    panel.status:SetShown(not small)
+    panel.title:SetShown(not small or db.showMinimizedTitle)
+    panel.arrow.icon:SetRotation(small and math.pi/2 or 0)
+    panel.arrow:ClearAllPoints()
+    panel.title:SetWidth(0)
+    local titleWidth=math.ceil(panel.title:GetStringWidth())+2
+    if small then
+        local width=db.showMinimizedTitle and math.min(300,titleWidth) or 0
+        panel.title:SetWidth(math.max(1,width))
+        panel:SetSize(width>0 and width+40 or 30,30)
+        panel.arrow:SetPoint("RIGHT",-2,0)
+    else
+        panel.title:SetWidth(math.min(titleWidth,math.max(30,panel:GetWidth()-panel.status:GetStringWidth()-74)))
+        panel.arrow:SetPoint("LEFT",panel.title,"RIGHT",2,0)
+    end
+end
 local function updateDisplay()
     if not panel then return end
     local list,parents=visibleRows(false); local rowHeight=math.max(db.iconSize+4,db.fontSize+6)
     local per=panelCapacity(rowHeight); local cols=math.max(1,math.ceil(#list/per)); local rows=math.min(#list,per)
     local colWidth=math.max(212,db.iconSize+db.fontSize*13+44)
-    panel:SetSize(cols*colWidth+12,math.max(57,rows*rowHeight+38))
+    if not minimized() then panel:SetSize(cols*colWidth+12,math.max(57,rows*rowHeight+38)) end
     panel:SetBackdropColor(db.background[1],db.background[2],db.background[3],db.backgroundAlpha)
     panel:SetBackdropBorderColor(db.border[1],db.border[2],db.border[3],db.borderAlpha)
-    panel.title:SetText(profile().name); panel.empty:SetShown(#list==0)
+    panel.title:SetText(profile().name); panel.empty:SetShown(not minimized() and #list==0)
+    layoutHeader()
+    if minimized() then
+        for _,row in ipairs(displayRows) do
+            if GameTooltip:IsOwned(row) then GameTooltip:Hide() end
+            row:Hide(); row.item=nil; row.index=nil; row.parentIndex=nil
+        end
+        return
+    end
     local zoom=db.iconZoom/100
     for i,index in ipairs(list) do
         local item=items()[index]
@@ -1196,7 +1243,10 @@ refreshCounts=function()
             row.name:SetTextColor(colorCount(n,1))
         end
     end
-    if panel then panel.status:SetText(ready.."/"..total.." ready") end
+    if panel then
+        panel.status:SetText(ready.."/"..total.." ready")
+        if not minimized() then layoutHeader() end
+    end
     if config then config.status:SetText(ready.." of "..total.." items ready") end
 end
 renderConfig=function()
@@ -1405,8 +1455,36 @@ local function createAppearance(f,page)
     heading("List dropdown",-423)
     local sortAdded=check(page,"Sort list names by order added (instead of A-Z)",400,function(v) db.sortListsByAdded=v end)
     sortAdded:SetPoint("TOPLEFT",20,-448)
+    heading("Visibility",-480)
+    local showTitle=check(page,"Show list title when minimized",265,function(v)
+        db.showMinimizedTitle=v; appearanceChanged()
+    end)
+    showTitle:SetPoint("TOPLEFT",20,-508)
+    local caption=label(page,"Auto minimize","small"); caption:SetPoint("TOPLEFT",292,-514)
+    local menu=CreateFrame("Frame",nil,page,"BackdropTemplate")
+    local selector=button(page,"",178,26,function() menu:SetShown(not menu:IsShown()) end,"dropdown")
+    selector:SetPoint("TOPRIGHT",-18,-507)
+    local arrow=selector:CreateTexture(nil,"ARTWORK"); arrow:SetSize(26,26)
+    arrow:SetPoint("RIGHT",-2,0); arrow:SetTexture(MEDIA.."arrow.tga")
+    menu:SetFrameLevel(f:GetFrameLevel()+20); menu:SetSize(178,104)
+    menu:SetPoint("BOTTOMLEFT",selector,"TOPLEFT",0,2)
+    menu:SetBackdrop({bgFile=WHITE,edgeFile=WHITE,edgeSize=1})
+    menu:SetBackdropColor(.075,.075,.075,1); menu:SetBackdropBorderColor(.28,.28,.28,1)
+    menu:SetScript("OnShow",function() arrow:SetRotation(math.pi) end)
+    menu:SetScript("OnHide",function() arrow:SetRotation(0) end); menu:Hide()
+    page:SetScript("OnHide",function() menu:Hide() end)
+    for i,name in ipairs(visibilityModes) do
+        local choice=button(menu,name,174,25,function()
+            menu:Hide()
+            if db.autoMinimize~=i then expandedOverride=false end
+            db.autoMinimize=i; updateVisibility(); syncAppearance(); appearanceChanged()
+        end,"choice")
+        choice:SetPoint("TOPLEFT",2,-2-(i-1)*25)
+    end
     syncAppearance=function()
         busy=true; for _,fn in pairs(controls) do fn() end
+        showTitle:SetChecked(db.showMinimizedTitle)
+        selector:SetText(visibilityModes[db.autoMinimize])
         sortAdded:SetChecked(db.sortListsByAdded)
         auto:SetChecked(db.autoWrap); f.rowsBox:SetText(tostring(db.rowsPerColumn)); f.rowsBox:EnableMouse(not db.autoWrap); if db.autoWrap then f.rowsBox:ClearFocus() end
         f.rowsBox:SetAlpha(db.autoWrap and .4 or 1); rowsLabel:SetAlpha(db.autoWrap and .4 or 1); busy=false
@@ -1471,7 +1549,7 @@ local function createConfig()
     local close=closeButton(titlebar,24,24,function() f:Hide() end); close:SetPoint("TOPRIGHT",f,"TOPRIGHT",-8,-8)
     tinsert(UISpecialFrames,"ComposedConfig")
     local listPage=CreateFrame("Frame",nil,f); listPage:SetPoint("TOPLEFT",0,-70); listPage:SetPoint("BOTTOMRIGHT",0,0); enableDrop(listPage)
-    local appearance=CreateFrame("Frame",nil,f); appearance:SetPoint("TOPLEFT",0,-75); appearance:SetPoint("BOTTOMRIGHT",0,42+actionHeight); appearance:Hide()
+    local appearance=CreateFrame("Frame",nil,f); appearance:SetPoint("TOPLEFT",0,-75); appearance:SetPoint("BOTTOMRIGHT",0,0); appearance:Hide()
     f.listPage=listPage; f.appearancePage=appearance
     local listTab,configTab
     -- The baseline spans the window, with an opening beneath the active tab.
@@ -1673,6 +1751,22 @@ local function makePanel()
     settings:SetScript("OnHide",function() gear:SetAlpha(.8) end)
     settings:SetScript("OnClick",toggleConfig)
     panel.status=label(panel,"","small"); panel.status:SetPoint("RIGHT",settings,"LEFT",-5,0); panel.status:SetTextColor(.7,.7,.72)
+    local arrow=CreateFrame("Button",nil,panel); panel.arrow=arrow; arrow:SetSize(26,26)
+    arrow.icon=arrow:CreateTexture(nil,"ARTWORK"); arrow.icon:SetAllPoints(); arrow.icon:SetTexture(MEDIA.."arrow.tga")
+    arrow:SetScript("OnClick",function()
+        if minimized() then
+            char.minimized=false; expandedOverride=autoActive
+        else
+            char.minimized=true; expandedOverride=false
+        end
+        GameTooltip:Hide(); appearanceChanged()
+    end)
+    arrow:SetScript("OnEnter",function(self)
+        GameTooltip:SetOwner(self,"ANCHOR_RIGHT")
+        GameTooltip:SetText(minimized() and "Expand checklist" or "Minimize checklist")
+        GameTooltip:Show()
+    end)
+    arrow:SetScript("OnLeave",function() GameTooltip:Hide() end)
     local empty=CreateFrame("Button",nil,panel); panel.empty=empty; empty:SetPoint("TOPLEFT",8,-30); empty:SetHeight(21)
     local text=label(empty,"Click here to manage list","small"); empty.textLabel=text; text:SetPoint("LEFT",0,0); text:SetTextColor(.65,.65,.65)
     empty:SetWidth(text:GetStringWidth()+2)
@@ -1748,6 +1842,10 @@ local function init()
     ComposedCharacterDB=type(ComposedCharacterDB)=="table" and ComposedCharacterDB or {}; char=ComposedCharacterDB
     char.editorClosed=type(char.editorClosed)=="table" and char.editorClosed or {}
     char.panelClosed=type(char.panelClosed)=="table" and char.panelClosed or {}
+    char.minimized=char.minimized==true
+    db.showMinimizedTitle=db.showMinimizedTitle~=false
+    db.autoMinimize=safeNumber(db.autoMinimize,1,1,#visibilityModes)
+    updateVisibility("PLAYER_LOGIN")
     char.active=1
     for i,p in ipairs(db.profiles) do if p.id==char.activeID then char.active=i; break end end
     char.activeID=db.profiles[char.active].id
@@ -1765,6 +1863,8 @@ local function init()
     syncSets(); attach()
 end
 events:RegisterEvent("ADDON_LOADED"); events:RegisterEvent("PLAYER_LOGIN"); events:RegisterEvent("PLAYER_ENTERING_WORLD")
+local visibilityEvents={PLAYER_REGEN_DISABLED=true,PLAYER_REGEN_ENABLED=true,PLAYER_UPDATE_RESTING=true,ZONE_CHANGED_NEW_AREA=true}
+for event in pairs(visibilityEvents) do pcall(events.RegisterEvent,events,event) end
 for _,ev in ipairs({"BAG_UPDATE_DELAYED","PLAYER_EQUIPMENT_CHANGED","BANKFRAME_OPENED","BANKFRAME_CLOSED","PLAYERBANKSLOTS_CHANGED","GET_ITEM_INFO_RECEIVED","PLAYER_REGEN_ENABLED","EQUIPMENT_SETS_CHANGED","EQUIPMENT_SWAP_FINISHED","UI_SCALE_CHANGED","DISPLAY_SIZE_CHANGED"}) do pcall(events.RegisterEvent,events,ev) end
 events:SetScript("OnEvent",function(self,event,arg1)
     if event=="ADDON_LOADED" and arg1==ADDON then init(); return end
@@ -1772,7 +1872,12 @@ events:SetScript("OnEvent",function(self,event,arg1)
     if event=="UI_SCALE_CHANGED" or event=="DISPLAY_SIZE_CHANGED" then
         for frame in pairs(controlBorders) do sizeControlBorder(frame) end
     elseif event=="ADDON_LOADED" then if not hooked then attach() else watchPopup() end
-    elseif event=="PLAYER_LOGIN" or event=="PLAYER_ENTERING_WORLD" then syncSets(); attach(); refreshCounts()
+    elseif event=="PLAYER_LOGIN" or event=="PLAYER_ENTERING_WORLD" then updateVisibility(event); syncSets(); attach(); refreshCounts()
+    elseif visibilityEvents[event] then
+        local before=minimized()
+        updateVisibility(event)
+        if before~=minimized() then updateDisplay() end
+        refreshCounts()
     elseif event=="EQUIPMENT_SETS_CHANGED" then syncSets(true); refresh()
     elseif event=="GET_ITEM_INFO_RECEIVED" then
         local found=false; for _,item in ipairs(items()) do if hasItem(item,arg1) then found=true; break elseif item.kind=="set" then for _,id in ipairs(item.members) do if id==arg1 then found=true; break end end end end
